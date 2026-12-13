@@ -1,0 +1,53 @@
+{
+ "S0a_k0_n10_p1": {
+  "model_error": {
+   "mean": 0.62,
+   "rms": 14.29,
+   "p95_abs": 40.01
+  },
+  "snapshots": 76,
+  "slots": 7599,
+  "coherence": {
+   "0/5/10 (type B)": 0.9817,
+   "2/7/11 (rec. 1.1)": 0.054
+  },
+  "k": 0.0,
+  "max_abs_truth_hz": 57.97,
+  "residual_minus_truth": {
+   "mean": -6.0,
+   "rms": 31.63,
+   "max_abs": 57.97
+  },
+  "fit_ppm_of_doppler": -121.6,
+  "fit_seconds_of_rate": 0.0178,
+  "fit_rms_after": 31.24,
+  "ul_mcs_mean": 8.9,
+  "ul_goodput_mac_mean_mbps": 2.498
+ },
+ "S0b_k0.01_n10_p1": {
+  "model_error": {
+   "mean": -0.4,
+   "rms": 13.96,
+   "p95_abs": 42.54
+  },
+  "snapshots": 75,
+  "slots": 7500,
+  "coherence": {
+   "0/5/10 (type B)": 0.9802,
+   "2/7/11 (rec. 1.1)": 0.0547
+  },
+  "k": 0.01,
+  "max_abs_truth_hz": 430.29,
+  "residual_minus_truth": {
+   "mean": -4.09,
+   "rms": 32.52,
+   "max_abs": 56.15
+  },
+  "fit_ppm_of_doppler": 84.7,
+  "fit_seconds_of_rate": 0.0343,
+  "fit_rms_after": 31.89,
+  "ul_mcs_mean": 8.93,
+  "ul_goodput_mac_mean_mbps": 2.508,
+  "ul_iperf_mean_mbps": 2.477
+ }
+}

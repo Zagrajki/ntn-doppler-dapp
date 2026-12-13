@@ -1,0 +1,879 @@
+diff --git a/openair1/SCHED_NR/phy_procedures_nr_gNB.c b/openair1/SCHED_NR/phy_procedures_nr_gNB.c
+index 824a3b02db..c3935d1db6 100644
+--- a/openair1/SCHED_NR/phy_procedures_nr_gNB.c
++++ b/openair1/SCHED_NR/phy_procedures_nr_gNB.c
+@@ -28,6 +28,7 @@
+ #ifdef E3_AGENT
+ #include "openair2/E3AP/service_models/l1_kpm_sm/e3_ran_buffers.h"
+ #include "openair2/E3AP/service_models/l1_kpm_sm/l1_kpm_sm.h"
++#include "openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_l1.h"
+ #endif // E3_AGENT
+ 
+ //#define DEBUG_RXDATA
+@@ -1219,6 +1220,10 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
+       continue;
+     NR_gNB_PUSCH *pusch_vars = &gNB->pusch_vars[ULSCH_id];
+     NR_gNB_ULSCH_t *ulsch = &gNB->ulsch[ULSCH_id];
++#ifdef E3_AGENT
++    /* ntn-doppler-dapp, patch B: UL frequency correction of RAN function 3, before channel estimation */
++    ntn_fo_pusch_pre(gNB, &pusch[i].pusch_pdu, frame_rx, slot_rx);
++#endif // E3_AGENT
+     if (handle_pusch_decode_trigger(gNB, pusch_vars, ulsch, UL_INFO, &pusch_DTX))
+       ulsch_idx_to_decode[num_pusch++] = ULSCH_id;
+   }
+@@ -1270,6 +1275,8 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
+   if ((sel == NR_UPLINK_SLOT || sel == NR_MIXED_SLOT) && l1_kpm_sm_has_subscribers()) {
+     e3_ran_buffers_push_rxdataF(gNB, frame_rx, slot_rx);
+   }
++  /* ntn-doppler-dapp, patch B: PUSCH info of this slot (with CRC) for RAN function 3 */
++  ntn_fo_slot_end(gNB, frame_rx, slot_rx, UL_INFO->crc_ind.crc_list, UL_INFO->crc_ind.number_crcs);
+ #endif // E3_AGENT
+ 
+   return pusch_DTX;
+diff --git a/openair2/E3AP/config/e3_config.h b/openair2/E3AP/config/e3_config.h
+index 10cb85007d..516a3daff6 100644
+--- a/openair2/E3AP/config/e3_config.h
++++ b/openair2/E3AP/config/e3_config.h
+@@ -7,6 +7,7 @@
+ // SM identifiers, used by enabled_sms.
+ #define E3_SM_ID_SPECTRUM  1   // Spectrum SM: sensing telemetry + control
+ #define E3_SM_ID_KPM       2   // L1-KPM SM: PHY IQ metadata
++#define E3_SM_ID_NTN_FO    3   // NTN-FO SM: UL PUSCH info + UL frequency correction (ntn-doppler-dapp)
+ 
+ // Default FP16 IQ scale factor (cuPHY fixed-point baseline, 1/2048).
+ #define E3_FP16_BETA_DEFAULT (1.0 / 2048.0)
+diff --git a/openair2/E3AP/e3_agent.c b/openair2/E3AP/e3_agent.c
+index c25c5fd5a7..46606733fe 100644
+--- a/openair2/E3AP/e3_agent.c
++++ b/openair2/E3AP/e3_agent.c
+@@ -2,6 +2,7 @@
+ #include "config/e3_config.h"
+ #include "service_models/spectrum_sm/spectrum_sm.h"
+ #include "service_models/l1_kpm_sm/l1_kpm_sm.h"
++#include "service_models/ntn_fo_sm/ntn_fo_sm.h"
+ 
+ // TODO replace pthreads with itti or use a faster way
+ // #include "intertask_interface.h"
+@@ -80,6 +81,7 @@ void on_dapp_status_changed(void)
+   LOG_I(E3AP, "dApp status changed, triggering RIC Service Update\n");
+   spectrum_telemetry_set_period_us(min_subscription_period_us(E3_SM_ID_SPECTRUM));
+   l1_kpm_sm_set_period_us(min_subscription_period_us(E3_SM_ID_KPM));
++  ntn_fo_sm_set_period_us(min_subscription_period_us(E3_SM_ID_NTN_FO));
+ #ifdef E2_AGENT
+   notify_dapp_status_changed();
+ #endif
+@@ -223,6 +225,22 @@ int e3_init()
+     }
+   }
+ 
++  // SM NTN-FO (ntn-doppler-dapp, patch B). Not fatal: without it the gNB works as before.
++  if (sm_enabled(E3_SM_ID_NTN_FO, enabled_sms, num_enabled_sms)) {
++    e3_c_service_model_desc_t *desc_sm_ntnfo = create_ntn_fo_sm_model();
++    e3_service_model_handle_t *sm_ntnfo = desc_sm_ntnfo ? e3_service_model_create_from_c(desc_sm_ntnfo) : NULL;
++    if (sm_ntnfo) {
++      ntn_fo_sm_set_handle(sm_ntnfo);
++      err = e3_agent_register_sm(e3.agent, sm_ntnfo);
++      if (err != 0) {
++        LOG_E(E3AP, "Failed to register NTN-FO SM (err=%d: %s)\n", err, e3_error_to_string(err));
++        e3_service_model_destroy(sm_ntnfo);
++      }
++    } else {
++      LOG_W(E3AP, "NTN-FO SM not available\n");
++    }
++  }
++
+   /* Start LAST, once every SM and handler is in place: libe3's contract is
+    * register-before-start. start() spawns the setup thread immediately, and a
+    * dApp connecting before registration would get an empty ranFunctionList
+diff --git a/openair2/E3AP/service_models/CMakeLists.txt b/openair2/E3AP/service_models/CMakeLists.txt
+index 7fc3486611..19508b525a 100644
+--- a/openair2/E3AP/service_models/CMakeLists.txt
++++ b/openair2/E3AP/service_models/CMakeLists.txt
+@@ -14,6 +14,7 @@ add_dependencies(e3_sm_worker generate_T)
+ 
+ add_subdirectory(spectrum_sm)
+ add_subdirectory(l1_kpm_sm)
++add_subdirectory(ntn_fo_sm)    # ntn-doppler-dapp, patch B
+ add_dependencies(spectrum_sm generate_T)
+ add_dependencies(l1_kpm_sm generate_T)
+ 
+@@ -29,6 +30,7 @@ target_include_directories(service_models INTERFACE
+ target_link_libraries(service_models INTERFACE
+     ${SPECTRUM_SM_LIBRARY}
+     ${L1_KPM_SM_LIBRARY}
++    ${NTN_FO_SM_LIBRARY}
+     e3_sm_worker
+ )
+ 
+diff --git a/openair2/E3AP/service_models/ntn_fo_sm/CMakeLists.txt b/openair2/E3AP/service_models/ntn_fo_sm/CMakeLists.txt
+new file mode 100644
+index 0000000000..e38af2ee94
+--- /dev/null
++++ b/openair2/E3AP/service_models/ntn_fo_sm/CMakeLists.txt
+@@ -0,0 +1,16 @@
++# ntn-doppler-dapp, patch B: NTN-FO service model (RAN function 3).
++add_subdirectory(MESSAGES)
++add_library(ntn_fo_sm STATIC ntn_fo_sm.c ntn_fo_l1.c)
++target_include_directories(ntn_fo_sm PUBLIC
++    ${CMAKE_CURRENT_SOURCE_DIR}
++    ${CMAKE_CURRENT_SOURCE_DIR}/..
++    ${CMAKE_SOURCE_DIR}
++    ${CMAKE_SOURCE_DIR}/common/utils/LOG
++    ${CMAKE_SOURCE_DIR}/openair1
++    ${CMAKE_SOURCE_DIR}/openair2/E3AP
++    ${CLIBE3_INCLUDE_DIRS}
++    ${NTN_FO_SM_ASN1_INCLUDE_DIR}
++)
++target_link_libraries(ntn_fo_sm rt pthread m ${NTN_FO_SM_ASN1_LIB})
++add_dependencies(ntn_fo_sm ${NTN_FO_SM_ASN1_LIB} generate_T)
++set(NTN_FO_SM_LIBRARY ntn_fo_sm PARENT_SCOPE)
+diff --git a/openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/ASN1/V1/e3sm_ntn_fo.asn b/openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/ASN1/V1/e3sm_ntn_fo.asn
+new file mode 100644
+index 0000000000..47f5efbe94
+--- /dev/null
++++ b/openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/ASN1/V1/e3sm_ntn_fo.asn
+@@ -0,0 +1,70 @@
++-- NTN-FO Service Model (E3 RAN function 3): UL PUSCH information and UL frequency correction.
++--
++-- SPDX-License-Identifier: LicenseRef-CSSL-1.0
++-- Part of the ntn-doppler-dapp project. The same file lives in the OAI tree under
++-- openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/ASN1/V1/ (patch oai-e3-ntn-fo-sm.patch).
++--
++-- Telemetry (one indication per slot that carries at least one PUSCH):
++--   1 = PUSCH list, 2 = timestamp, 3 = SFN, 4 = slot.
++-- Control:
++--   1 = NtnFo-SetCorrection: replaces the whole correction table; an empty list clears it.
++--
++-- Encoding: aligned PER, like the other E3 service models of this OAI fork.
++--
++-- Frequency correction semantics: a correction of +X Hz means "the UL signal of this RNTI
++-- arrives X Hz too high". The gNB multiplies every PUSCH resource element of OFDM symbol l
++-- by exp(-j*2*pi*X*t(l)), where t(l) is the centre of the FFT window of symbol l counted
++-- from the start of the slot, before PUSCH channel estimation.
++
++NTN-FO-SM DEFINITIONS AUTOMATIC TAGS ::= BEGIN
++
++NtnFo-RanFunctionData ::= SEQUENCE {
++    name            OCTET STRING (SIZE (1..32)),
++    version         INTEGER (0..65535),
++    description     OCTET STRING (SIZE (1..128))
++}
++
++-- One PUSCH received in the slot.
++NtnFo-Pusch ::= SEQUENCE {
++    rnti                INTEGER (0..65535),
++    bwpStart            INTEGER (0..274),
++    rbStart             INTEGER (0..274),
++    rbSize              INTEGER (1..275),
++    startSymbol         INTEGER (0..13),
++    nrOfSymbols         INTEGER (1..14),
++    dmrsSymbPos         INTEGER (0..16383),         -- bit l set = DMRS in symbol l
++    dmrsConfigType      INTEGER (0..1),
++    numCdmGrpsNoData    INTEGER (1..3),
++    dmrsScramblingId    INTEGER (0..65535),         -- N_ID the gNB uses: phy_cell_id
++    scid                INTEGER (0..1),
++    transformPrecoding  INTEGER (0..1),             -- FAPI: 0 = enabled, 1 = disabled (CP-OFDM)
++    mcs                 INTEGER (0..31),
++    qamModOrder         INTEGER (1..8),
++    harqRound           INTEGER (0..7),
++    crcStatus           INTEGER (0..2),             -- 0 = ok, 1 = error, 2 = DTX / not decoded
++    snrX10              INTEGER (-500..800),        -- PUSCH SNR estimate of the gNB, 0.1 dB
++    appliedCorrMilliHz  INTEGER (-3000000..3000000),-- correction applied to this PUSCH
++    appliedSeq          INTEGER (0..4294967295)     -- seq of the control it came from (0 = none)
++}
++
++NtnFo-Indication ::= SEQUENCE {
++    timestamp   INTEGER,                            -- CLOCK_MONOTONIC, ns (like L1-KPM)
++    sfn         INTEGER (0..1023),
++    slot        INTEGER (0..159),
++    pusch       SEQUENCE (SIZE (0..16)) OF NtnFo-Pusch
++}
++
++NtnFo-Correction ::= SEQUENCE {
++    rnti            INTEGER (0..65535),
++    corrMilliHz     INTEGER (-3000000..3000000)
++}
++
++NtnFo-SetCorrection ::= SEQUENCE {
++    seq         INTEGER (0..4294967295),            -- chosen by the dApp, echoed as appliedSeq
++    measSfn     INTEGER (0..1023),                  -- last slot of the measurement window
++    measSlot    INTEGER (0..159),
++    ttlMs       INTEGER (1..60000),                 -- the gNB drops the entries after this time
++    corrections SEQUENCE (SIZE (0..16)) OF NtnFo-Correction
++}
++
++END
+diff --git a/openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/ASN1/V1/e3sm_ntn_fo.cmake b/openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/ASN1/V1/e3sm_ntn_fo.cmake
+new file mode 100644
+index 0000000000..fc5603cfe8
+--- /dev/null
++++ b/openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/ASN1/V1/e3sm_ntn_fo.cmake
+@@ -0,0 +1,29 @@
++set(NTN_FO_SM_GRAMMAR ASN1/V1/e3sm_ntn_fo.asn)
++
++# Support files as in e3sm_l1_kpm.cmake plus SEQUENCE OF; anything else the linker needs comes
++# from the other asn1c libraries of nr-softmodem (as for the L1-KPM and Spectrum models).
++set(ntn_fo_sm_source
++    ANY_aper.c ANY.c ANY_uper.c ANY_xer.c aper_decoder.c aper_encoder.c aper_opentype.c aper_support.c
++    asn_application.c asn_bit_data.c asn_codecs_prim.c asn_codecs_prim_xer.c asn_internal.c
++    asn_random_fill.c asn_SEQUENCE_OF.c asn_SET_OF.c ber_tlv_length.c ber_tlv_tag.c
++    constr_SEQUENCE.c constr_SEQUENCE_OF.c constr_SET_OF.c constr_TYPE.c constraints.c
++    OCTET_STRING_aper.c OCTET_STRING.c OCTET_STRING_uper.c OCTET_STRING_xer.c
++    per_decoder.c per_encoder.c per_opentype.c per_support.c
++    INTEGER.c INTEGER_aper.c INTEGER_uper.c INTEGER_xer.c
++    uper_decoder.c uper_encoder.c uper_opentype.c uper_support.c
++    xer_decoder.c xer_encoder.c xer_support.c
++    NtnFo-RanFunctionData.c NtnFo-Pusch.c NtnFo-Indication.c NtnFo-Correction.c NtnFo-SetCorrection.c
++)
++
++set(ntn_fo_sm_headers
++    ANY_aper.h ANY.h ANY_uper.h ANY_xer.h aper_decoder.h aper_encoder.h aper_opentype.h aper_support.h
++    asn_application.h asn_bit_data.h asn_codecs_prim.h asn_codecs_prim_xer.h asn_internal.h
++    asn_random_fill.h asn_SEQUENCE_OF.h asn_SET_OF.h ber_tlv_length.h ber_tlv_tag.h
++    constr_SEQUENCE.h constr_SEQUENCE_OF.h constr_SET_OF.h constr_TYPE.h constraints.h
++    OCTET_STRING_aper.h OCTET_STRING.h OCTET_STRING_uper.h OCTET_STRING_xer.h
++    per_decoder.h per_encoder.h per_opentype.h per_support.h
++    INTEGER.h INTEGER_aper.h INTEGER_uper.h INTEGER_xer.h
++    uper_decoder.h uper_encoder.h uper_opentype.h uper_support.h
++    xer_decoder.h xer_encoder.h xer_support.h
++    NtnFo-RanFunctionData.h NtnFo-Pusch.h NtnFo-Indication.h NtnFo-Correction.h NtnFo-SetCorrection.h
++)
+diff --git a/openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/CMakeLists.txt b/openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/CMakeLists.txt
+new file mode 100644
+index 0000000000..fc8fd8d69f
+--- /dev/null
++++ b/openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# ntn-doppler-dapp, patch B: ASN.1 of the NTN-FO service model (RAN function 3), aligned PER.
++include(ASN1/V1/e3sm_ntn_fo.cmake)
++run_asn1c(${CMAKE_CURRENT_SOURCE_DIR}/${NTN_FO_SM_GRAMMAR}
++          ""
++          OUTPUT ${ntn_fo_sm_source} ${ntn_fo_sm_headers}
++          OPTIONS -pdu=all -gen-APER -gen-UPER -no-gen-JER -no-gen-BER -no-gen-OER -fno-include-deps -fcompound-names -findirect-choice -no-gen-example
++          COMMENT "NTN-FO SM source files"
++)
++add_library(ntn_fo_sm_asn1 ${ntn_fo_sm_source})
++target_include_directories(ntn_fo_sm_asn1 PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
++target_compile_options(ntn_fo_sm_asn1 PRIVATE -DASN_DISABLE_OER_SUPPORT -w)
++set(NTN_FO_SM_ASN1_LIB ntn_fo_sm_asn1 PARENT_SCOPE)
++set(NTN_FO_SM_ASN1_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}" PARENT_SCOPE)
+diff --git a/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_l1.c b/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_l1.c
+new file mode 100644
+index 0000000000..33c6ac8ef8
+--- /dev/null
++++ b/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_l1.c
+@@ -0,0 +1,129 @@
++/*
++ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ */
++
++/**
++ * @file ntn_fo_l1.c
++ * @brief L1 hooks of the NTN-FO service model (ntn-doppler-dapp, patch B).
++ *
++ * The correction is a phase rotation per OFDM symbol: every PUSCH resource element of symbol l
++ * is multiplied by exp(-j*2*pi*f*t(l)) in rxdataF, in place, before nr_rx_pusch_tp(). At
++ * |f| <= 1.5 kHz (10 % of the subcarrier spacing) the inter-carrier interference that a rotation
++ * after the FFT cannot remove stays below -20 dB, -27 dB at the 370 Hz of the k = 1 % scenario.
++ * The L1-KPM snapshot is taken later from the same rxdataF, so the dApp sees the corrected IQ.
++ */
++#include "ntn_fo_l1.h"
++#include "ntn_fo_sm.h"
++
++#include <math.h>
++#include <string.h>
++
++#include "PHY/TOOLS/tools_defs.h"
++#include "common/utils/LOG/log.h"
++#include "../pub_channel.h"
++
++double ntn_fo_symbol_time(const NR_DL_FRAME_PARMS *fp, int l)
++{
++  /* numerology 0: the long CP opens every half subframe (symbols 0 and 7 of the slot) */
++  const int n = fp->ofdm_symbol_size;
++  const int cp0 = fp->nb_prefix_samples0;
++  const int cp = fp->nb_prefix_samples;
++  long start = 0;
++  for (int i = 0; i < l; i++)
++    start += n + (i % 7 == 0 ? cp0 : cp);
++  const double fs = fp->samples_per_subframe * 1000.0;
++  return (start + (l % 7 == 0 ? cp0 : cp) + n / 2.0) / fs;
++}
++
++static void rotate_pusch(PHY_VARS_gNB *gNB, const nfapi_nr_pusch_pdu_t *p, int slot, double hz)
++{
++  const NR_DL_FRAME_PARMS *fp = &gNB->frame_parms;
++  const int n = fp->ofdm_symbol_size;
++  const int k0 = (fp->first_carrier_offset + (p->bwp_start + p->rb_start) * NR_NB_SC_PER_RB) % n;
++  const int n_re = p->rb_size * NR_NB_SC_PER_RB;
++  const int end = p->start_symbol_index + p->nr_of_symbols;
++  for (int l = p->start_symbol_index; l < end && l < fp->symbols_per_slot; l++) {
++    const double ph = -2.0 * M_PI * hz * ntn_fo_symbol_time(fp, l);
++    const c16_t w = {(int16_t)lround(32767.0 * cos(ph)), (int16_t)lround(32767.0 * sin(ph))};
++    for (int aa = 0; aa < fp->nb_antennas_rx; aa++) {
++      c16_t *s = gNB->common_vars.rxdataF[aa] + ((slot % RU_RX_SLOT_DEPTH) * fp->symbols_per_slot + l) * n;
++      int k = k0;
++      for (int i = 0; i < n_re; i++) {
++        s[k] = c16mulShift(s[k], w, 15);
++        if (++k == n)
++          k = 0;
++      }
++    }
++  }
++}
++
++/* one accumulator per L1 thread: PUSCH of the slot being processed */
++static __thread ntn_fo_slot_t acc;
++static __thread int acc_frame = -1, acc_slot = -1;
++
++void ntn_fo_pusch_pre(PHY_VARS_gNB *gNB, const nfapi_nr_pusch_pdu_t *pdu, int frame, int slot)
++{
++  if (!ntn_fo_sm_has_subscribers())
++    return;
++  static bool checked;
++  if (!checked) {
++    checked = true;
++    if (gNB->frame_parms.numerology_index != 0)
++      LOG_W(E3AP, "[NTN-FO] numerology %d: symbol times assume numerology 0, corrections will be off\n",
++            gNB->frame_parms.numerology_index);
++  }
++  if (frame != acc_frame || slot != acc_slot) {
++    memset(&acc, 0, sizeof(acc));
++    acc_frame = frame;
++    acc_slot = slot;
++  }
++  double hz;
++  uint32_t seq;
++  ntn_fo_get_correction(pdu->rnti, &hz, &seq);
++  if (hz != 0.0)
++    rotate_pusch(gNB, pdu, slot, hz);
++  if (acc.n_pusch >= NTN_FO_MAX_PUSCH)
++    return;
++  ntn_fo_pusch_t *q = &acc.pusch[acc.n_pusch++];
++  q->rnti = pdu->rnti;
++  q->bwp_start = pdu->bwp_start;
++  q->rb_start = pdu->rb_start;
++  q->rb_size = pdu->rb_size;
++  q->start_symbol = pdu->start_symbol_index;
++  q->nr_of_symbols = pdu->nr_of_symbols;
++  q->dmrs_symb_pos = pdu->ul_dmrs_symb_pos;
++  q->dmrs_config_type = pdu->dmrs_config_type;
++  q->num_cdm_grps_no_data = pdu->num_dmrs_cdm_grps_no_data;
++  q->dmrs_scrambling_id = gNB->gNB_config.cell_config.phy_cell_id.value; /* what the gNB really uses */
++  q->scid = pdu->scid;
++  q->transform_precoding = pdu->transform_precoding;
++  q->mcs = pdu->mcs_index;
++  q->qam_mod_order = pdu->qam_mod_order;
++  q->harq_round = pdu->pusch_data.rv_index; /* round is not in the PDU; rv tells retransmissions apart */
++  q->crc_status = 2;
++  q->snr_x10 = 0;
++  q->applied_millihz = (int32_t)lround(hz * 1000.0);
++  q->applied_seq = seq;
++}
++
++void ntn_fo_slot_end(const PHY_VARS_gNB *gNB, int frame, int slot, const nfapi_nr_crc_t *crc_list, int n_crc)
++{
++  (void)gNB;
++  if (!ntn_fo_sm_has_subscribers() || frame != acc_frame || slot != acc_slot || acc.n_pusch == 0)
++    return;
++  for (int i = 0; i < acc.n_pusch; i++) {
++    ntn_fo_pusch_t *q = &acc.pusch[i];
++    for (int c = 0; c < n_crc; c++) {
++      const nfapi_nr_crc_t *crc = &crc_list[c];
++      if (crc->rnti != q->rnti)
++        continue;
++      q->crc_status = crc->tb_crc_status ? 1 : 0;
++      q->snr_x10 = (int16_t)(crc->ul_cqi * 5 - 640); /* ul_cqi = (SNR + 64) * 2 */
++    }
++  }
++  acc.timestamp_ns = pub_channel_now_ns();
++  acc.sfn = (uint16_t)frame;
++  acc.slot = (uint16_t)slot;
++  ntn_fo_publish(&acc);
++  acc_frame = acc_slot = -1;
++}
+diff --git a/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_l1.h b/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_l1.h
+new file mode 100644
+index 0000000000..1fe7e93066
+--- /dev/null
++++ b/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_l1.h
+@@ -0,0 +1,27 @@
++/*
++ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ */
++
++/**
++ * @file ntn_fo_l1.h
++ * @brief L1 hooks of the NTN-FO service model (ntn-doppler-dapp, patch B).
++ *
++ * phy_procedures_gNB_uespec_RX calls ntn_fo_pusch_pre() for every PUSCH, before its channel
++ * estimation, and ntn_fo_slot_end() once per slot, after decoding (CRC known) and after the IQ
++ * snapshot of L1-KPM. Both do nothing while no dApp subscribes to RAN function 3.
++ */
++#ifndef NTN_FO_L1_H
++#define NTN_FO_L1_H
++
++#include "PHY/defs_gNB.h"
++
++/** Rotate the REs of this PUSCH by the correction of its RNTI and remember the PUSCH. */
++void ntn_fo_pusch_pre(PHY_VARS_gNB *gNB, const nfapi_nr_pusch_pdu_t *pdu, int frame, int slot);
++
++/** Attach CRC and SNR (UL_INFO->crc_ind) and hand the slot to the indication worker. */
++void ntn_fo_slot_end(const PHY_VARS_gNB *gNB, int frame, int slot, const nfapi_nr_crc_t *crc, int n_crc);
++
++/** Time of the centre of the FFT window of symbol l, from the start of the slot (s). */
++double ntn_fo_symbol_time(const NR_DL_FRAME_PARMS *fp, int l);
++
++#endif /* NTN_FO_L1_H */
+diff --git a/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_sm.c b/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_sm.c
+new file mode 100644
+index 0000000000..28de2c893d
+--- /dev/null
++++ b/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_sm.c
+@@ -0,0 +1,362 @@
++/*
++ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ */
++
++/**
++ * @file ntn_fo_sm.c
++ * @brief NTN-FO service model (RAN function 3): indication worker, correction table, controls.
++ *
++ * ntn-doppler-dapp, patch B. The worker plumbing (e3_sm_worker, pub_channel) is the one of the
++ * L1-KPM service model; unlike L1-KPM, slots go through a small ring, so a worker that wakes up
++ * late still sends every slot instead of only the latest one.
++ */
++#include "ntn_fo_sm.h"
++
++#include <inttypes.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "../../e3_agent.h"
++#include "../e3_sm_worker.h"
++#include "../pub_channel.h"
++#include "common/utils/LOG/log.h"
++
++#include "NtnFo-Indication.h"
++#include "NtnFo-Pusch.h"
++#include "NtnFo-RanFunctionData.h"
++#include "NtnFo-SetCorrection.h"
++#include "NtnFo-Correction.h"
++#include "aper_decoder.h"
++#include "aper_encoder.h"
++
++/* ---- correction table ---- */
++
++typedef struct {
++  uint16_t rnti;
++  int32_t millihz;
++  uint32_t seq;
++  uint64_t expire_ns;
++} corr_entry_t;
++
++static struct {
++  pthread_mutex_t lock;
++  corr_entry_t e[NTN_FO_MAX_CORR];
++  int n;
++  uint64_t last_log_ns;
++} g_tab = {.lock = PTHREAD_MUTEX_INITIALIZER};
++
++static void table_clear(const char *why)
++{
++  pthread_mutex_lock(&g_tab.lock);
++  const int had = g_tab.n;
++  g_tab.n = 0;
++  pthread_mutex_unlock(&g_tab.lock);
++  if (had)
++    LOG_I(E3AP, "[NTN-FO] correction table cleared (%s)\n", why);
++}
++
++bool ntn_fo_get_correction(uint16_t rnti, double *hz, uint32_t *seq)
++{
++  *hz = 0.0;
++  *seq = 0;
++  bool found = false;
++  const uint64_t now = pub_channel_now_ns();
++  pthread_mutex_lock(&g_tab.lock);
++  for (int i = 0; i < g_tab.n; i++) {
++    if (g_tab.e[i].rnti != rnti)
++      continue;
++    if (now > g_tab.e[i].expire_ns) {
++      LOG_W(E3AP, "[NTN-FO] correction for RNTI %04x expired (seq %u), no longer applied\n", rnti, g_tab.e[i].seq);
++      g_tab.e[i] = g_tab.e[--g_tab.n];
++      break;
++    }
++    *hz = g_tab.e[i].millihz / 1000.0;
++    *seq = g_tab.e[i].seq;
++    found = true;
++    break;
++  }
++  pthread_mutex_unlock(&g_tab.lock);
++  return found;
++}
++
++/* ---- slot ring: L1 producer -> indication worker ---- */
++
++#define NTN_FO_RING 64
++static pub_channel_t g_chan = PUB_CHANNEL_INIT;
++static ntn_fo_slot_t g_ring[NTN_FO_RING];
++static uint64_t g_written; /* slots written so far (under g_chan.mutex) */
++
++typedef struct {
++  uint64_t read;
++  int n;
++  ntn_fo_slot_t slots[NTN_FO_RING];
++} ntn_fo_iter_t;
++static ntn_fo_iter_t g_iter;
++static uint64_t g_dropped;
++
++void ntn_fo_publish(const ntn_fo_slot_t *slot)
++{
++  pub_channel_lock(&g_chan);
++  g_ring[g_written % NTN_FO_RING] = *slot;
++  g_written++;
++  pub_channel_publish_and_wake(&g_chan);
++  pub_channel_unlock(&g_chan);
++}
++
++static bool ntn_fo_wait_and_fetch(void *iteration_buffer, uint64_t wait_ns, uint64_t *caller_sequence)
++{
++  ntn_fo_iter_t *it = (ntn_fo_iter_t *)iteration_buffer;
++  pub_channel_wait(&g_chan, NULL, NULL, 0, wait_ns, caller_sequence);
++  pub_channel_lock(&g_chan);
++  if (g_written - it->read > NTN_FO_RING) { /* the worker fell behind: skip the overwritten slots */
++    g_dropped += g_written - it->read - NTN_FO_RING;
++    it->read = g_written - NTN_FO_RING;
++  }
++  it->n = 0;
++  while (it->read < g_written)
++    it->slots[it->n++] = g_ring[it->read++ % NTN_FO_RING];
++  pub_channel_unlock(&g_chan);
++  return it->n > 0;
++}
++
++/* ---- encoding ---- */
++
++static int encode_indication(const ntn_fo_slot_t *s, uint8_t *out, size_t out_size)
++{
++  NtnFo_Pusch_t items[NTN_FO_MAX_PUSCH];
++  NtnFo_Pusch_t *ptrs[NTN_FO_MAX_PUSCH];
++  memset(items, 0, sizeof(items));
++  for (int i = 0; i < s->n_pusch; i++) {
++    const ntn_fo_pusch_t *p = &s->pusch[i];
++    NtnFo_Pusch_t *q = &items[i];
++    q->rnti = p->rnti;
++    q->bwpStart = p->bwp_start;
++    q->rbStart = p->rb_start;
++    q->rbSize = p->rb_size;
++    q->startSymbol = p->start_symbol;
++    q->nrOfSymbols = p->nr_of_symbols;
++    q->dmrsSymbPos = p->dmrs_symb_pos & 0x3FFF;
++    q->dmrsConfigType = p->dmrs_config_type;
++    q->numCdmGrpsNoData = p->num_cdm_grps_no_data ? p->num_cdm_grps_no_data : 1;
++    q->dmrsScramblingId = p->dmrs_scrambling_id;
++    q->scid = p->scid;
++    q->transformPrecoding = p->transform_precoding ? 1 : 0;
++    q->mcs = p->mcs;
++    q->qamModOrder = p->qam_mod_order ? p->qam_mod_order : 1;
++    q->harqRound = p->harq_round & 7;
++    q->crcStatus = p->crc_status;
++    q->snrX10 = p->snr_x10 < -500 ? -500 : (p->snr_x10 > 800 ? 800 : p->snr_x10);
++    q->appliedCorrMilliHz = p->applied_millihz;
++    q->appliedSeq = p->applied_seq;
++    ptrs[i] = q;
++  }
++  NtnFo_Indication_t ind;
++  memset(&ind, 0, sizeof(ind));
++  ind.timestamp = (long)s->timestamp_ns;
++  ind.sfn = s->sfn;
++  ind.slot = s->slot;
++  ind.pusch.list.array = ptrs;
++  ind.pusch.list.count = s->n_pusch;
++  ind.pusch.list.size = s->n_pusch;
++  asn_enc_rval_t r = aper_encode_to_buffer(&asn_DEF_NtnFo_Indication, NULL, &ind, out, out_size);
++  if (r.encoded < 0)
++    return -1;
++  return (int)((r.encoded + 7) / 8);
++}
++
++/* ---- worker ---- */
++
++static bool ntn_fo_emit(void *iteration_buffer, uint64_t batch_count);
++static void ntn_fo_signal_shutdown(void)
++{
++  pub_channel_signal_shutdown(&g_chan);
++}
++static void ntn_fo_on_stop(void)
++{
++  table_clear("last subscriber gone");
++}
++
++static const e3_sm_worker_vtable_t g_vtable = {
++    .ran_function_id = NTN_FO_SM_RAN_FUNCTION_ID,
++    .log_tag = "NTN-FO",
++    .iteration_buffer = &g_iter,
++    .wait_and_fetch = ntn_fo_wait_and_fetch,
++    .emit = ntn_fo_emit,
++    .signal_shutdown = ntn_fo_signal_shutdown,
++    .on_start = NULL,
++    .on_stop = ntn_fo_on_stop,
++    .on_destroy = NULL,
++};
++static e3_sm_worker_t g_worker = E3_SM_WORKER_INITIALIZER(&g_vtable, 0);
++
++static bool ntn_fo_emit(void *iteration_buffer, uint64_t batch_count)
++{
++  ntn_fo_iter_t *it = (ntn_fo_iter_t *)iteration_buffer;
++  size_t n_dapps = 0;
++  uint32_t *dapps = e3_agent_get_ran_function_subscribers(e3.agent, NTN_FO_SM_RAN_FUNCTION_ID, &n_dapps);
++  for (int k = 0; k < it->n && dapps && n_dapps > 0; k++) {
++    uint8_t buf[2048];
++    const int len = encode_indication(&it->slots[k], buf, sizeof(buf));
++    if (len < 0) {
++      static int warned;
++      if (!warned++)
++        LOG_E(E3AP, "[NTN-FO] indication encode failed\n");
++      continue;
++    }
++    for (size_t i = 0; i < n_dapps; i++)
++      e3_sm_worker_emit_to_dapp(&g_worker, dapps[i], buf, (size_t)len);
++  }
++  e3_agent_free_uint32_array(dapps);
++  if (batch_count == 1)
++    LOG_I(E3AP, "[NTN-FO] first indication batch (%d slots)\n", it->n);
++  else if (batch_count % 8192 == 0)
++    LOG_I(E3AP, "[NTN-FO] %" PRIu64 " batches, %" PRIu64 " slots dropped by the ring\n", batch_count, g_dropped);
++  return true;
++}
++
++void ntn_fo_sm_set_handle(e3_service_model_handle_t *sm_handle)
++{
++  e3_sm_worker_set_handle(&g_worker, sm_handle);
++}
++
++bool ntn_fo_sm_has_subscribers(void)
++{
++  return e3_sm_worker_is_running(&g_worker);
++}
++
++void ntn_fo_sm_set_period_us(uint32_t period_us)
++{
++  e3_sm_worker_set_period_us(&g_worker, period_us);
++}
++
++/* ---- control ---- */
++
++static void answer(e3_service_model_handle_t *h, uint32_t dapp_id, uint32_t req, bool ok, const char *detail)
++{
++  e3_service_model_emit_control_response(h, dapp_id, req, ok ? 0 : 1, ok ? -1 : 0, ok ? NULL : detail, NULL, 0);
++}
++
++static e3_error_t ntn_fo_process_control(e3_service_model_handle_t *sm_handle,
++                                         void *sm_context,
++                                         uint32_t request_message_id,
++                                         uint32_t dapp_id,
++                                         uint32_t ran_function_id,
++                                         uint32_t control_id,
++                                         const uint8_t *data,
++                                         size_t data_len,
++                                         uint32_t sequence_id)
++{
++  (void)sm_context;
++  (void)sequence_id;
++  if (ran_function_id != NTN_FO_SM_RAN_FUNCTION_ID || control_id != NTN_FO_CID_SET_CORRECTION || !data || !data_len) {
++    answer(sm_handle, dapp_id, request_message_id, false, "unknown control");
++    return E3_SM_ERROR_INVALID_PARAM;
++  }
++  if (!e3_sm_worker_is_running(&g_worker)) { /* control after the last unsubscribe: ignore */
++    answer(sm_handle, dapp_id, request_message_id, false, "not subscribed");
++    return E3_SM_ERROR_INVALID_PARAM;
++  }
++  NtnFo_SetCorrection_t *msg = NULL;
++  asn_dec_rval_t d = aper_decode_complete(NULL, &asn_DEF_NtnFo_SetCorrection, (void **)&msg, data, data_len);
++  if (d.code != RC_OK || !msg) {
++    ASN_STRUCT_FREE(asn_DEF_NtnFo_SetCorrection, msg);
++    answer(sm_handle, dapp_id, request_message_id, false, "decode error");
++    return E3_SM_ERROR_INVALID_PARAM;
++  }
++  corr_entry_t e[NTN_FO_MAX_CORR];
++  int n = 0;
++  bool ok = msg->ttlMs >= 1 && msg->ttlMs <= 60000;
++  const uint64_t expire = pub_channel_now_ns() + (uint64_t)msg->ttlMs * 1000000ULL;
++  for (int i = 0; ok && i < msg->corrections.list.count && n < NTN_FO_MAX_CORR; i++) {
++    const NtnFo_Correction_t *c = msg->corrections.list.array[i];
++    if (labs(c->corrMilliHz) > NTN_FO_MAX_ABS_MILLIHZ) {
++      ok = false;
++      break;
++    }
++    e[n++] = (corr_entry_t){.rnti = (uint16_t)c->rnti, .millihz = (int32_t)c->corrMilliHz,
++                            .seq = (uint32_t)msg->seq, .expire_ns = expire};
++  }
++  const uint32_t seq = (uint32_t)msg->seq;
++  ASN_STRUCT_FREE(asn_DEF_NtnFo_SetCorrection, msg);
++  if (!ok) {
++    LOG_W(E3AP, "[NTN-FO] control seq %u refused (correction above %.1f kHz or bad TTL)\n", seq,
++          NTN_FO_MAX_ABS_MILLIHZ / 1e6);
++    answer(sm_handle, dapp_id, request_message_id, false, "out of range");
++    return E3_SM_ERROR_INVALID_PARAM;
++  }
++  pthread_mutex_lock(&g_tab.lock);
++  memcpy(g_tab.e, e, sizeof(e[0]) * n);
++  g_tab.n = n;
++  const uint64_t now = pub_channel_now_ns();
++  const bool log_now = now - g_tab.last_log_ns > 1000000000ULL || n == 0;
++  if (log_now)
++    g_tab.last_log_ns = now;
++  pthread_mutex_unlock(&g_tab.lock);
++  if (log_now) {
++    if (n == 0)
++      LOG_I(E3AP, "[NTN-FO] control seq %u: correction table cleared by dApp %u\n", seq, dapp_id);
++    else
++      LOG_I(E3AP, "[NTN-FO] control seq %u: RNTI %04x correction %.3f Hz (%d entries)\n", seq, e[0].rnti,
++            e[0].millihz / 1000.0, n);
++  }
++  answer(sm_handle, dapp_id, request_message_id, true, NULL);
++  return E3_SUCCESS;
++}
++
++/* ---- lifecycle and descriptor ---- */
++
++static e3_error_t sm_init(void *c) { (void)c; return e3_sm_worker_init(&g_worker); }
++static void sm_destroy(void *c) { (void)c; e3_sm_worker_destroy(&g_worker); }
++static e3_error_t sm_start(void *c) { (void)c; return e3_sm_worker_start(&g_worker); }
++static void sm_stop(void *c) { (void)c; e3_sm_worker_stop(&g_worker); }
++static int sm_is_running(void *c) { (void)c; return e3_sm_worker_is_running(&g_worker) ? 1 : 0; }
++
++e3_c_service_model_desc_t *create_ntn_fo_sm_model(void)
++{
++  static const uint32_t telemetry_ids[] = {NTN_FO_TID_PUSCH, NTN_FO_TID_TIMESTAMP, NTN_FO_TID_SFN, NTN_FO_TID_SLOT};
++  static const uint32_t control_ids[] = {NTN_FO_CID_SET_CORRECTION};
++  static uint8_t rf_data[256];
++  static size_t rf_len;
++  if (e3_get_encoding() != E3_ENCODING_ASN1) {
++    LOG_W(E3AP, "[NTN-FO] only E3Configuration.encoding = \"asn1\" is supported: RAN function 3 not offered\n");
++    return NULL;
++  }
++  if (!rf_len) {
++    NtnFo_RanFunctionData_t rf;
++    memset(&rf, 0, sizeof(rf));
++    static const char name[] = "NTN-FO";
++    static const char desc[] = "NTN-FO SM: UL PUSCH info and UL frequency correction.";
++    rf.name.buf = (uint8_t *)name;
++    rf.name.size = sizeof(name) - 1;
++    rf.version = 1;
++    rf.description.buf = (uint8_t *)desc;
++    rf.description.size = sizeof(desc) - 1;
++    asn_enc_rval_t r = aper_encode_to_buffer(&asn_DEF_NtnFo_RanFunctionData, NULL, &rf, rf_data, sizeof(rf_data));
++    if (r.encoded < 0) {
++      LOG_E(E3AP, "[NTN-FO] cannot encode the RAN function data\n");
++      return NULL;
++    }
++    rf_len = (size_t)((r.encoded + 7) / 8);
++  }
++  static e3_c_service_model_desc_t desc;
++  memset(&desc, 0, sizeof(desc));
++  desc.name = "NTN-FO";
++  desc.version = 1;
++  desc.ran_function_id = NTN_FO_SM_RAN_FUNCTION_ID;
++  desc.telemetry_ids = telemetry_ids;
++  desc.telemetry_ids_len = sizeof(telemetry_ids) / sizeof(telemetry_ids[0]);
++  desc.control_ids = control_ids;
++  desc.control_ids_len = sizeof(control_ids) / sizeof(control_ids[0]);
++  desc.ran_function_data = rf_data;
++  desc.ran_function_data_len = rf_len;
++  desc.sm_init = sm_init;
++  desc.sm_destroy = sm_destroy;
++  desc.sm_start = sm_start;
++  desc.sm_stop = sm_stop;
++  desc.sm_is_running = sm_is_running;
++  desc.sm_process_control = ntn_fo_process_control;
++  desc.sm_context = &g_worker;
++  return &desc;
++}
+diff --git a/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_sm.h b/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_sm.h
+new file mode 100644
+index 0000000000..eed157f042
+--- /dev/null
++++ b/openair2/E3AP/service_models/ntn_fo_sm/ntn_fo_sm.h
+@@ -0,0 +1,78 @@
++/*
++ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ */
++
++/**
++ * @file ntn_fo_sm.h
++ * @brief NTN-FO service model (E3 RAN function 3): UL PUSCH information and UL frequency correction.
++ *
++ * ntn-doppler-dapp, patch B. Modelled on the L1-KPM service model.
++ *
++ * Telemetry (one indication per slot with at least one PUSCH): allocation, DMRS, CRC, SNR and
++ * the correction applied to each PUSCH. Control 1 replaces a table {RNTI: correction in Hz} that
++ * expires after a TTL; the L1 hook (ntn_fo_l1.c) rotates the PUSCH resource elements of each
++ * listed RNTI before PUSCH channel estimation.
++ */
++#ifndef NTN_FO_SM_H
++#define NTN_FO_SM_H
++
++#include <libe3/c_api.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "openair2/E3AP/config/e3_config.h"
++
++#define NTN_FO_SM_RAN_FUNCTION_ID E3_SM_ID_NTN_FO
++
++#define NTN_FO_TID_PUSCH 1u
++#define NTN_FO_TID_TIMESTAMP 2u
++#define NTN_FO_TID_SFN 3u
++#define NTN_FO_TID_SLOT 4u
++#define NTN_FO_CID_SET_CORRECTION 1u
++
++#define NTN_FO_MAX_PUSCH 16
++#define NTN_FO_MAX_CORR 16
++#define NTN_FO_MAX_ABS_MILLIHZ 1500000 /* 1.5 kHz: inside the +-1.4 kHz range of the DMRS estimator */
++
++typedef struct {
++  uint16_t rnti;
++  uint16_t bwp_start;
++  uint16_t rb_start;
++  uint16_t rb_size;
++  uint8_t start_symbol;
++  uint8_t nr_of_symbols;
++  uint16_t dmrs_symb_pos;
++  uint8_t dmrs_config_type;
++  uint8_t num_cdm_grps_no_data;
++  uint16_t dmrs_scrambling_id;
++  uint8_t scid;
++  uint8_t transform_precoding;
++  uint8_t mcs;
++  uint8_t qam_mod_order;
++  uint8_t harq_round;
++  uint8_t crc_status; /* 0 ok, 1 error, 2 DTX / not decoded */
++  int16_t snr_x10;
++  int32_t applied_millihz;
++  uint32_t applied_seq;
++} ntn_fo_pusch_t;
++
++typedef struct {
++  uint64_t timestamp_ns;
++  uint16_t sfn;
++  uint16_t slot;
++  uint8_t n_pusch;
++  ntn_fo_pusch_t pusch[NTN_FO_MAX_PUSCH];
++} ntn_fo_slot_t;
++
++e3_c_service_model_desc_t *create_ntn_fo_sm_model(void);
++void ntn_fo_sm_set_handle(e3_service_model_handle_t *sm_handle);
++void ntn_fo_sm_set_period_us(uint32_t period_us);
++bool ntn_fo_sm_has_subscribers(void);
++
++/** Correction for an RNTI: false (and 0 Hz) when there is none or it expired. */
++bool ntn_fo_get_correction(uint16_t rnti, double *hz, uint32_t *seq);
++
++/** Queue one slot for the indication worker (called by the L1 hook). */
++void ntn_fo_publish(const ntn_fo_slot_t *slot);
++
++#endif /* NTN_FO_SM_H */

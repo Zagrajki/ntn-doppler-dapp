@@ -1,0 +1,70 @@
+-- NTN-FO Service Model (E3 RAN function 3): UL PUSCH information and UL frequency correction.
+--
+-- SPDX-License-Identifier: LicenseRef-CSSL-1.0
+-- Part of the ntn-doppler-dapp project. The same file lives in the OAI tree under
+-- openair2/E3AP/service_models/ntn_fo_sm/MESSAGES/ASN1/V1/ (patch oai-e3-ntn-fo-sm.patch).
+--
+-- Telemetry (one indication per slot that carries at least one PUSCH):
+--   1 = PUSCH list, 2 = timestamp, 3 = SFN, 4 = slot.
+-- Control:
+--   1 = NtnFo-SetCorrection: replaces the whole correction table; an empty list clears it.
+--
+-- Encoding: aligned PER, like the other E3 service models of this OAI fork.
+--
+-- Frequency correction semantics: a correction of +X Hz means "the UL signal of this RNTI
+-- arrives X Hz too high". The gNB multiplies every PUSCH resource element of OFDM symbol l
+-- by exp(-j*2*pi*X*t(l)), where t(l) is the centre of the FFT window of symbol l counted
+-- from the start of the slot, before PUSCH channel estimation.
+
+NTN-FO-SM DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+
+NtnFo-RanFunctionData ::= SEQUENCE {
+    name            OCTET STRING (SIZE (1..32)),
+    version         INTEGER (0..65535),
+    description     OCTET STRING (SIZE (1..128))
+}
+
+-- One PUSCH received in the slot.
+NtnFo-Pusch ::= SEQUENCE {
+    rnti                INTEGER (0..65535),
+    bwpStart            INTEGER (0..274),
+    rbStart             INTEGER (0..274),
+    rbSize              INTEGER (1..275),
+    startSymbol         INTEGER (0..13),
+    nrOfSymbols         INTEGER (1..14),
+    dmrsSymbPos         INTEGER (0..16383),         -- bit l set = DMRS in symbol l
+    dmrsConfigType      INTEGER (0..1),
+    numCdmGrpsNoData    INTEGER (1..3),
+    dmrsScramblingId    INTEGER (0..65535),         -- N_ID the gNB uses: phy_cell_id
+    scid                INTEGER (0..1),
+    transformPrecoding  INTEGER (0..1),             -- FAPI: 0 = enabled, 1 = disabled (CP-OFDM)
+    mcs                 INTEGER (0..31),
+    qamModOrder         INTEGER (1..8),
+    harqRound           INTEGER (0..7),
+    crcStatus           INTEGER (0..2),             -- 0 = ok, 1 = error, 2 = DTX / not decoded
+    snrX10              INTEGER (-500..800),        -- PUSCH SNR estimate of the gNB, 0.1 dB
+    appliedCorrMilliHz  INTEGER (-3000000..3000000),-- correction applied to this PUSCH
+    appliedSeq          INTEGER (0..4294967295)     -- seq of the control it came from (0 = none)
+}
+
+NtnFo-Indication ::= SEQUENCE {
+    timestamp   INTEGER,                            -- CLOCK_MONOTONIC, ns (like L1-KPM)
+    sfn         INTEGER (0..1023),
+    slot        INTEGER (0..159),
+    pusch       SEQUENCE (SIZE (0..16)) OF NtnFo-Pusch
+}
+
+NtnFo-Correction ::= SEQUENCE {
+    rnti            INTEGER (0..65535),
+    corrMilliHz     INTEGER (-3000000..3000000)
+}
+
+NtnFo-SetCorrection ::= SEQUENCE {
+    seq         INTEGER (0..4294967295),            -- chosen by the dApp, echoed as appliedSeq
+    measSfn     INTEGER (0..1023),                  -- last slot of the measurement window
+    measSlot    INTEGER (0..159),
+    ttlMs       INTEGER (1..60000),                 -- the gNB drops the entries after this time
+    corrections SEQUENCE (SIZE (0..16)) OF NtnFo-Correction
+}
+
+END

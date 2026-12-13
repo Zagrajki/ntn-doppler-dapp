@@ -1,0 +1,65 @@
+[
+ {
+  "orbit_from": -378,
+  "orbit_to": -293,
+  "k": 0.0,
+  "max_residual_hz": 59,
+  "mcs": 8.88,
+  "bler": 0.0,
+  "goodput_mbps": 2.51
+ },
+ {
+  "orbit_from": -293,
+  "orbit_to": -203,
+  "k": 0.01,
+  "max_residual_hz": 426,
+  "mcs": 8.85,
+  "bler": 0.001,
+  "goodput_mbps": 2.48
+ },
+ {
+  "orbit_from": -203,
+  "orbit_to": -113,
+  "k": 0.02,
+  "max_residual_hz": 766,
+  "mcs": 1.68,
+  "bler": 0.102,
+  "goodput_mbps": 0.77
+ },
+ {
+  "orbit_from": -113,
+  "orbit_to": 97,
+  "k": 0.0,
+  "max_residual_hz": 59,
+  "mcs": 8.9,
+  "bler": 0.0,
+  "goodput_mbps": 2.51
+ },
+ {
+  "orbit_from": 97,
+  "orbit_to": 187,
+  "k": 0.03,
+  "max_residual_hz": 1110,
+  "mcs": 0.03,
+  "bler": 0.297,
+  "goodput_mbps": 0.47
+ },
+ {
+  "orbit_from": 187,
+  "orbit_to": 277,
+  "k": 0.02,
+  "max_residual_hz": 792,
+  "mcs": 1.21,
+  "bler": 0.099,
+  "goodput_mbps": 0.67
+ },
+ {
+  "orbit_from": 277,
+  "orbit_to": 383,
+  "k": 0.01,
+  "max_residual_hz": 431,
+  "mcs": 8.91,
+  "bler": 0.005,
+  "goodput_mbps": 2.52
+ }
+]

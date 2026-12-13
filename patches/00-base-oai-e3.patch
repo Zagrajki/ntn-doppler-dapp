@@ -1,0 +1,113 @@
+diff --git a/openair2/E3AP/CMakeLists.txt b/openair2/E3AP/CMakeLists.txt
+index aa3d2ff52c..577470cde7 100644
+--- a/openair2/E3AP/CMakeLists.txt
++++ b/openair2/E3AP/CMakeLists.txt
+@@ -23,6 +23,7 @@ endif()
+ 
+ add_subdirectory(service_models)
+ add_library(e3ap e3_agent.c config/e3_config.c)
++add_dependencies(e3ap generate_T)
+ 
+ # target_link_libraries(e3ap PUBLIC OCP_ITTI) # TODO
+ 
+diff --git a/openair2/E3AP/e3_agent.c b/openair2/E3AP/e3_agent.c
+index b5fe3cb138..c25c5fd5a7 100644
+--- a/openair2/E3AP/e3_agent.c
++++ b/openair2/E3AP/e3_agent.c
+@@ -31,8 +31,10 @@ int e3_get_encoding(void)
+ static void e2_e3_bridge(uint32_t dapp_id,
+                               uint32_t ran_function_id,
+                               const uint8_t *report_data,
+-                              size_t report_size)
++                              size_t report_size,
++                              uint32_t sequence_id)
+ {
++  (void)sequence_id;
+   LOG_D(E3AP,
+         "Received dApp report for RAN function %u from dApp %u (%zu bytes)\n",
+         ran_function_id,
+@@ -265,7 +267,7 @@ int e3_send_xapp_control(uint32_t dapp_id,
+     return -1;
+   }
+ 
+-  e3_error_t err = e3_agent_send_xapp_control(e3.agent, dapp_id, ran_function_id, data, len);
++  e3_error_t err = e3_agent_send_xapp_control(e3.agent, dapp_id, ran_function_id, data, len, 0, NULL, 0);
+   if (err != E3_SUCCESS) {
+     LOG_E(E3AP,
+           "Failed to send xApp control to dApp %u for RAN function %u (err=%d)\n",
+diff --git a/openair2/E3AP/service_models/CMakeLists.txt b/openair2/E3AP/service_models/CMakeLists.txt
+index db31c8680a..7fc3486611 100644
+--- a/openair2/E3AP/service_models/CMakeLists.txt
++++ b/openair2/E3AP/service_models/CMakeLists.txt
+@@ -10,9 +10,12 @@ target_include_directories(e3_sm_worker PUBLIC
+     ${CLIBE3_INCLUDE_DIRS}
+ )
+ target_link_libraries(e3_sm_worker pthread)
++add_dependencies(e3_sm_worker generate_T)
+ 
+ add_subdirectory(spectrum_sm)
+ add_subdirectory(l1_kpm_sm)
++add_dependencies(spectrum_sm generate_T)
++add_dependencies(l1_kpm_sm generate_T)
+ 
+ add_library(service_models INTERFACE)
+ 
+diff --git a/openair2/E3AP/service_models/spectrum_sm/spectrum_sm.c b/openair2/E3AP/service_models/spectrum_sm/spectrum_sm.c
+index ca3b015c89..13e96e1f3a 100644
+--- a/openair2/E3AP/service_models/spectrum_sm/spectrum_sm.c
++++ b/openair2/E3AP/service_models/spectrum_sm/spectrum_sm.c
+@@ -84,7 +84,8 @@ static e3_error_t spectrum_sm_process_control(e3_service_model_handle_t* sm_hand
+                                               uint32_t ran_function_id,
+                                               uint32_t control_id,
+                                               const uint8_t* data,
+-                                              size_t data_len);
++                                              size_t data_len,
++                                              uint32_t sequence_id);
+ 
+ static e3_c_service_model_desc_t spectrum_sm_desc = {
+     .name = "spectrum_sm",
+@@ -556,8 +557,10 @@ static e3_error_t spectrum_sm_process_control(e3_service_model_handle_t* sm_hand
+                                               uint32_t ran_function_id,
+                                               uint32_t control_id,
+                                               const uint8_t* data,
+-                                              size_t data_len)
++                                              size_t data_len,
++                                              uint32_t sequence_id)
+ {
++  (void)sequence_id;
+   (void)dapp_id;
+ 
+   spectrum_sm_context_t *ctx = (spectrum_sm_context_t *)sm_context;
+diff --git a/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_phytest.c b/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_phytest.c
+index c14d8b1e1f..115cb98e20 100644
+--- a/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_phytest.c
++++ b/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_phytest.c
+@@ -132,7 +132,9 @@ void nr_preprocessor_phytest(gNB_MAC_INST *mac, post_process_pdsch_t *pp_pdsch)
+                                sched_ctrl->coreset,
+                                &sched_ctrl->sched_pdcch,
+                                0);
+-  AssertFatal(CCEIndex >= 0, "Could not find CCE for UE %04x\n", UE->rnti);
++  /* a dApp may block PRBs of every PDCCH candidate: skip this slot */
++  if (CCEIndex < 0)
++    return;
+ 
+   int alloc = -1;
+   int harq_pid = sched_ctrl->retrans_dl_harq.head;
+@@ -269,8 +271,15 @@ void nr_ul_preprocessor_phytest(gNB_MAC_INST *nr_mac, post_process_pusch_t *pp_p
+   DevAssert(n_tda > 0);
+   /* check only the first TDA: we are only interested in finding out if this TDA fits completely */
+   int rb_s = rbStart, rb_l = rbSize;
+-  get_best_ul_tda(nr_mac, beam, tda_p, 1, sched_frame, sched_slot, &rb_s, &rb_l);
+-  DevAssert(rb_s == rbStart && rb_l == rbSize);
++  /* a dApp may block PRBs (ulprbbl): use the largest free contiguous range
++   * instead of asserting that the full target allocation is free */
++  const int map_idx = ul_buffer_index(sched_frame, sched_slot, slots_frame, nr_mac->vrb_map_UL_size);
++  const uint16_t *ul_map = &nr_mac->common_channels[CC_id].vrb_map_UL[beam][map_idx * MAX_BWP_SIZE];
++  get_max_rb_range(ul_map, nr_mac->ulprbbl, SL_to_bitmap(tda_p->startSymbolIndex, tda_p->nrOfSymbols), &rb_s, &rb_l);
++  if (rb_l <= 0)
++    return;
++  rbStart = rb_s;
++  rbSize = rb_l;
+ 
+   const int buffer_index = ul_buffer_index(sched_frame, sched_slot, slots_frame, nr_mac->vrb_map_UL_size);
+   uint16_t *vrb_map_UL = &nr_mac->common_channels[CC_id].vrb_map_UL[beam][buffer_index * MAX_BWP_SIZE];

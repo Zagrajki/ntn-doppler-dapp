@@ -1,0 +1,122 @@
+diff --git a/radio/rfsimulator/apply_channelmod.c b/radio/rfsimulator/apply_channelmod.c
+index 0994231376..2bd0158f76 100644
+--- a/radio/rfsimulator/apply_channelmod.c
++++ b/radio/rfsimulator/apply_channelmod.c
+@@ -7,6 +7,44 @@
+ #include <openair1/SIMULATION/TOOLS/sim.h>
+ #include "openair2/LAYER2/NR_MAC_gNB/mac_config.h"
+ #include "rfsimulator.h"
++#include <stdio.h>
++
++/* ntn-doppler-dapp, patch A: UL frequency error injection (see rfsimulator.h). Only the UL
++ * channel model of the gNB (is_uplink) uses it; SIB19, delay and the Doppler log stay exact,
++ * so the UE still pre-compensates f_D and the residual at the gNB is exactly f_ul_err. */
++static struct {
++  double k;
++  double cfo_hz;
++  char file[256];
++} ul_fo;
++
++void rfsim_ul_fo_config(double k, double cfo_hz, const char *file)
++{
++  ul_fo.k = k;
++  ul_fo.cfo_hz = cfo_hz;
++  ul_fo.file[0] = 0;
++  if (file && *file)
++    snprintf(ul_fo.file, sizeof(ul_fo.file), "%s", file);
++  if (k != 0.0 || cfo_hz != 0.0 || ul_fo.file[0])
++    LOG_I(HW, "UL FO injection: k %.5f, cfo %.1f Hz, file %s\n", k, cfo_hz, ul_fo.file[0] ? ul_fo.file : "(none)");
++}
++
++/* Called once per simulated second. A missing or malformed file keeps the current values. */
++static void ul_fo_poll_file(void)
++{
++  if (!ul_fo.file[0])
++    return;
++  FILE *f = fopen(ul_fo.file, "r");
++  if (!f)
++    return;
++  double k, cfo;
++  if (fscanf(f, "%lf %lf", &k, &cfo) == 2 && (k != ul_fo.k || cfo != ul_fo.cfo_hz)) {
++    LOG_I(HW, "UL FO injection changed: k %.5f -> %.5f, cfo %.1f -> %.1f Hz\n", ul_fo.k, k, ul_fo.cfo_hz, cfo);
++    ul_fo.k = k;
++    ul_fo.cfo_hz = cfo;
++  }
++  fclose(f);
++}
+ 
+ void update_channel_model(channel_desc_t *channelDesc, int nbSamples, uint64_t TS)
+ {
+@@ -114,8 +152,9 @@ void update_channel_model(channel_desc_t *channelDesc, int nbSamples, uint64_t T
+         channelDesc->channel_offset = prop_delay * channelDesc->sampling_rate;
+ 
+       const double f_Doppler_shift_ue_sat = (-vel_ue_sat / c) * channelDesc->center_freq;
++      const double f_ul_err = ul_fo.k * f_Doppler_shift_ue_sat + ul_fo.cfo_hz; // patch A
+       if (channelDesc->enable_dynamic_Doppler)
+-        channelDesc->Doppler_phase_inc = 2 * M_PI * f_Doppler_shift_ue_sat / channelDesc->sampling_rate;
++        channelDesc->Doppler_phase_inc = 2 * M_PI * (f_Doppler_shift_ue_sat + f_ul_err) / channelDesc->sampling_rate;
+ 
+       if (TS / (unsigned int)channelDesc->sampling_rate != (TS + nbSamples) / (unsigned int)channelDesc->sampling_rate) {
+         LOG_I(HW,
+@@ -129,6 +168,8 @@ void update_channel_model(channel_desc_t *channelDesc, int nbSamples, uint64_t T
+               vel_sat_z);
+         LOG_I(HW, "Uplink delay %f ms, Doppler shift UE->SAT %f kHz\n", prop_delay * 1000, f_Doppler_shift_ue_sat / 1000);
+         LOG_I(HW, "Satellite velocity towards gNB: %f m/s, acceleration towards gNB: %f m/s²\n", -vel_sat_gnb, acc_sat_gnb);
++        LOG_I(HW, "UL FO error: k %.5f, cfo %.1f Hz, error %.3f Hz\n", ul_fo.k, ul_fo.cfo_hz, f_ul_err);
++        ul_fo_poll_file();
+       }
+ 
+       const int samples_per_subframe = channelDesc->sampling_rate / 1000;
+@@ -196,6 +237,14 @@ void update_channel_model(channel_desc_t *channelDesc, int nbSamples, uint64_t T
+         LOG_I(HW, "Downlink delay %f ms, Doppler shift SAT->UE %f kHz\n", prop_delay * 1000, f_Doppler_shift_sat_ue / 1000);
+       }
+     }
++  } else if (channelDesc->is_uplink && (ul_fo.cfo_hz != 0.0 || ul_fo.file[0])) {
++    /* patch A: constant UL CFO for models without a satellite (e.g. GEO with the AWGN model of
++     * the GEO configuration); rxAddInput rotates the samples whenever Doppler_phase_inc != 0 */
++    channelDesc->Doppler_phase_inc = 2 * M_PI * ul_fo.cfo_hz / channelDesc->sampling_rate;
++    if (TS / (unsigned int)channelDesc->sampling_rate != (TS + nbSamples) / (unsigned int)channelDesc->sampling_rate) {
++      LOG_I(HW, "UL FO error: k %.5f, cfo %.1f Hz, error %.3f Hz\n", ul_fo.k, ul_fo.cfo_hz, ul_fo.cfo_hz);
++      ul_fo_poll_file();
++    }
+   }
+ }
+ 
+diff --git a/radio/rfsimulator/rfsimulator.h b/radio/rfsimulator/rfsimulator.h
+index 895f9b8341..df958ff1b9 100644
+--- a/radio/rfsimulator/rfsimulator.h
++++ b/radio/rfsimulator/rfsimulator.h
+@@ -7,4 +7,8 @@
+ #include <stdbool.h>
+ void rxAddInput(c16_t **input_sig, cf_t *after_channel_sig, int rxAnt, channel_desc_t *channelDesc, int nbSamples);
+ void update_channel_model(channel_desc_t *channelDesc, int nbSamples, uint64_t TS);
++/* ntn-doppler-dapp, patch A: UL frequency error injection. The UL channel of the gNB applies
++ * f_D * (1 + k) + cfo_hz instead of the UL Doppler f_D. With a file, k and cfo_hz are read
++ * from it (two numbers) once per simulated second. */
++void rfsim_ul_fo_config(double k, double cfo_hz, const char *file);
+ #endif
+diff --git a/radio/rfsimulator/simulator.cpp b/radio/rfsimulator/simulator.cpp
+index da77b1fa66..64e3b4560d 100644
+--- a/radio/rfsimulator/simulator.cpp
++++ b/radio/rfsimulator/simulator.cpp
+@@ -107,6 +107,9 @@ typedef enum { SIMU_ROLE_SERVER = 1, SIMU_ROLE_CLIENT } simuRole;
+   STRINGPARAM(RFSIMU_BEAM_IDS,          "<initial beam ids>\n",                     simOpt, NULL,                             NULL),                  \
+   STRINGPARAM(RFSIMU_BEAM_GAINS,        "<beam gain matrix in toeplitz form>\n",    simOpt, NULL,                             NULL),                  \
+   DOUBLEPARAM("speed", "<speed limit: 1 = realtime, 0 = none>\n", simOpt, NULL, 0.0), \
++  DOUBLEPARAM("ul_doppler_err", "<UL Doppler error, fraction of the UL Doppler (0.01 = 1%)>\n", simOpt, NULL, 0.0), \
++  DOUBLEPARAM("ul_cfo_hz", "<constant UL frequency offset in Hz>\n", simOpt, NULL, 0.0), \
++  STRINGPARAM("ul_fo_file", "<file with k and cfo_hz, read once per second>\n", simOpt, NULL, NULL), \
+ };
+ // clang-format on
+ static void getset_currentchannels_type(char *buf, int debug, webdatadef_t *tdata, telnet_printfunc_t prnt);
+@@ -545,6 +548,10 @@ static void rfsimulator_readconfig(rfsimulator_state_t *rfsimulator)
+   rfsimulator->prop_delay_ms = *(gpd(rfsimuParam, sizeofArray(rfsimuParams), RFSIMU_PROP_DELAY)->dblptr);
+   rfsimulator->wait_timeout = *(gpd(rfsimuParam, sizeofArray(rfsimuParams), RFSIMU_WAIT_TIMEOUT)->iptr);
+   rfsimulator->speed = *(gpd(rfsimuParam, sizeofArray(rfsimuParams), "speed")->dblptr);
++  char **ul_fo_file = gpd(rfsimuParam, sizeofArray(rfsimuParams), "ul_fo_file")->strptr; // NULL when not given
++  rfsim_ul_fo_config(*(gpd(rfsimuParam, sizeofArray(rfsimuParams), "ul_doppler_err")->dblptr),
++                     *(gpd(rfsimuParam, sizeofArray(rfsimuParams), "ul_cfo_hz")->dblptr),
++                     ul_fo_file ? *ul_fo_file : NULL);
+ 
+   rfsim_beam_ctrl_t *beam_ctrl = rfsimulator->beam_ctrl;
+   beam_ctrl->enable_beams = *(gpd(rfsimuParam, sizeofArray(rfsimuParams), RFSIMU_ENABLE_BEAMS)->iptr);

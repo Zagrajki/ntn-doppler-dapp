@@ -1,0 +1,76 @@
+diff --git a/executables/nr-ue.c b/executables/nr-ue.c
+index 7fb5ad555f..075821b31b 100644
+--- a/executables/nr-ue.c
++++ b/executables/nr-ue.c
+@@ -798,6 +798,10 @@ void *UE_thread(void *arg)
+           decoded_frame_rx = (decoded_frame_rx + UE->init_sync_frame + trashed_frames) % MAX_FRAME_NUMBER;
+           syncData_t *syncMsg = (syncData_t *)NotifiedFifoData(res);
+           intialSyncOffset = syncMsg->rx_offset;
++        } else {
++          /* an SSB on a frame edge of the 20 ms window is never found: move the window by
++           * one slot, or the constant delay of a GEO satellite repeats the failure forever */
++          syncInFrame(UE, &sync_timestamp, duration_rx_to_tx, get_samples_per_slot(0, fp));
+         }
+         delNotifiedFIFO_elt(res);
+         stream_status = STREAM_STATUS_UNSYNC;
+diff --git a/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_prb_block.c b/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_prb_block.c
+index 7af32fed8d..89d21f5084 100644
+--- a/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_prb_block.c
++++ b/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_prb_block.c
+@@ -31,6 +31,10 @@ bool set_prb_block_mask(gNB_MAC_INST *mac, prb_block_dir_t dir, const uint16_t *
+     LOG_W(NR_MAC, "set_prb_block_mask: prb_block state not allocated\n");
+     return false;
+   }
++  /* FDD (NTN): block UL only. DL is a separate carrier, and a DL block also stops
++   * SIB19, so UEs lose UL sync once ntn-UlSyncValidityDuration runs out. */
++  if (dir == PRB_BLOCK_DIR_DL && mac->frame_structure.frame_type == FDD)
++    return true;
+   if (len > MAX_BWP_SIZE) {
+     LOG_W(NR_MAC, "set_prb_block_mask: len=%d clamped to MAX_BWP_SIZE=%d\n", len, MAX_BWP_SIZE);
+     len = MAX_BWP_SIZE;
+diff --git a/radio/rfsimulator/simulator.cpp b/radio/rfsimulator/simulator.cpp
+index 0acde168f0..da77b1fa66 100644
+--- a/radio/rfsimulator/simulator.cpp
++++ b/radio/rfsimulator/simulator.cpp
+@@ -108,2 +108,3 @@ typedef enum { SIMU_ROLE_SERVER = 1, SIMU_ROLE_CLIENT } simuRole;
+   STRINGPARAM(RFSIMU_BEAM_GAINS,        "<beam gain matrix in toeplitz form>\n",    simOpt, NULL,                             NULL),                  \
++  DOUBLEPARAM("speed", "<speed limit: 1 = realtime, 0 = none>\n", simOpt, NULL, 0.0), \
+ };
+@@ -198,6 +199,7 @@ typedef struct {
+   poll_telnetcmdq_func_t poll_telnetcmdq;
+   int wait_timeout;
+   double prop_delay_ms;
++  double speed;
+   rfsim_beam_ctrl_t *beam_ctrl;
+ } rfsimulator_state_t;
+ 
+@@ -542,6 +544,7 @@ static void rfsimulator_readconfig(rfsimulator_state_t *rfsimulator)
+   rfsimulator->chan_offset = *(gpd(rfsimuParam, sizeofArray(rfsimuParams), RFSIMU_OFFSET)->u64ptr);
+   rfsimulator->prop_delay_ms = *(gpd(rfsimuParam, sizeofArray(rfsimuParams), RFSIMU_PROP_DELAY)->dblptr);
+   rfsimulator->wait_timeout = *(gpd(rfsimuParam, sizeofArray(rfsimuParams), RFSIMU_WAIT_TIMEOUT)->iptr);
++  rfsimulator->speed = *(gpd(rfsimuParam, sizeofArray(rfsimuParams), "speed")->dblptr);
+ 
+   rfsim_beam_ctrl_t *beam_ctrl = rfsimulator->beam_ctrl;
+   beam_ctrl->enable_beams = *(gpd(rfsimuParam, sizeofArray(rfsimuParams), RFSIMU_ENABLE_BEAMS)->iptr);
+@@ -1523,6 +1526,21 @@ static int rfsimulator_read_beams(openair0_device_t *device,
+     }
+   }
+ 
++  if (t->speed > 0) { // do not run faster than speed x realtime
++    static struct timespec t0;
++    static openair0_timestamp_t ts0 = 0;
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    const double elapsed = (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
++    const double ahead = (t->nextRxTstamp - ts0) / (t->sample_rate * t->speed) - elapsed;
++    if (ahead < -0.1 || ahead > 0.1) { // first call, or too slow a PC: restart the clock
++      t0 = now;
++      ts0 = t->nextRxTstamp;
++    } else if (ahead > 0) {
++      usleep(ahead * 1e6);
++    }
++  }
++
+   return nsamps;
+ }
+ 
