@@ -173,12 +173,27 @@ pass runner pings through the UE first and retries with a fresh core). Runs hit 
 
 ## Reproduce
 
-Ubuntu 22.04 with the OAI build dependencies and [libe3](https://github.com/wineslab/libe3) 0.7.0 (E3 library),
-Docker with Compose ≥ 2.36, Python 3.12, 16 GB RAM recommended.
+Ubuntu 22.04 (x86_64) with the OAI build dependencies, [libe3](https://github.com/wineslab/libe3) 0.7.0
+(E3 library), Docker with Compose ≥ 2.36 and Python 3.12; 16 GB RAM and ~15 GB of free disk recommended.
+`scripts/install_prereqs.sh` installs whatever of this is missing (run it as your normal user, it asks for
+`sudo` itself; a step already satisfied is skipped):
+
+| Step | What it installs |
+|---|---|
+| system packages | compiler, CMake, Ninja, `libjson-c-dev` (E3 agent), `nlohmann-json3-dev` (libe3), curl |
+| Python 3.12 | `python3.12`, `-venv`, `-dev` from the deadsnakes PPA (Ubuntu 22.04 has 3.10) |
+| Docker | Docker Engine and the Compose plugin from Docker's apt repository; adds you to group `docker` |
+| libe3 0.7.0 | clone into `env/libe3`, `build_libe3 -I`, `build_libe3 --disable-uring --install` → `/usr/local`. Without protobuf and the io_uring link: both need newer `protoc` / `liburing` than Ubuntu 22.04 has, and neither is used here (ASN.1 over zmq) |
+| OAI build dependencies | clone of OAI `14270b9e64` into `env/oai`, `build_oai -I` (apt packages, asn1c, SIMDE) |
+
+`scripts/install_prereqs.sh --check` only reports what is there and changes nothing. After you are added to
+group `docker`, log out and in again. If Ubuntu's own `docker.io` is installed, the script stops and tells you
+which packages to remove first.
 
 One command per scenario (fresh core network, gNB, one 13-minute pass, gNB stopped):
 
 ```bash
+scripts/install_prereqs.sh                   # once: system packages, Python 3.12, Docker, libe3, OAI dependencies
 scripts/setup_env.sh                         # OAI 14270b9e64 + base patches + patches A, B; venv; configs
 scripts/run_experiment.sh C 0.02 1 -10       # case C, k = 2 %, 1 pass, UL noise −10 dB -> runs/one
 . scripts/env.sh; $PY -m ntnfo.gui.app --live runs/one     # second terminal: http://127.0.0.1:8080

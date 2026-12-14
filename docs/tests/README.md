@@ -19,6 +19,12 @@ checkout of OAI `14270b9e64`, and `./build_oai -w SIMU --ninja --gNB --nrUE --bu
 `BUILD SHOULD BE SUCCESSFUL` (10.5 min at `-j4`). Tail of the log: `fresh_build_tail.log`. This was a fresh source
 tree, not a fresh OS: the host already had the OAI build dependencies and libe3 0.7.0.
 
+From a fresh OS: in a clean `ubuntu:22.04` container (as a user with `sudo`, GCC 11.4, CMake 3.22),
+`scripts/install_prereqs.sh` installs every prerequisite, a second run skips them all, then
+`scripts/setup_env.sh` applies the four patches, builds `nr-softmodem` and `nr-uesoftmodem` against the libe3
+it installed, and `pytest` passes (28). Only the Docker daemon check fails there, since a container runs no
+daemon; the gNB, the UE and the core network were not started in that test.
+
 ## Integration (OAI rfsim)
 
 | Test | Setup | Result |

@@ -8,6 +8,11 @@ export PY="$WORK/venv/bin/python"
 export CORE_DIR="$WORK/oai/ci-scripts/yaml_files/5g_rfsimulator_ntn_geo"
 export UL_FO_FILE="${UL_FO_FILE:-/tmp/ntn_ul_fo}"
 
+# Pinned versions (scripts/install_prereqs.sh, scripts/setup_env.sh)
+export OAI_REPO=https://github.com/wineslab/dApp-openairinterface5g OAI_COMMIT=14270b9e64
+export DAPPLIB_REPO=https://github.com/wineslab/dApp-library DAPPLIB_VERSION=0.5.0
+export LIBE3_REPO=https://github.com/wineslab/libe3 LIBE3_VERSION=0.7.0
+
 # The gNB of this project only (another nr-softmodem on the host, e.g. of another setup, is left alone).
 our_gnb() { local p; for p in $(pgrep -x nr-softmodem); do
   [ "$(readlink -f "/proc/$p/exe" 2>/dev/null)" = "$(readlink -f "$OAIB/nr-softmodem")" ] && echo "$p"; done; }
